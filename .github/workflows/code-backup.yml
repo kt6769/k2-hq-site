@@ -1,0 +1,133 @@
+name: Code backup to Google Drive
+
+# Every night GitHub packs this whole repository (every branch and tag, with all history) into one file
+# and saves it to the owner's Google Drive, beside K2 HQ's own backups:
+#     My Drive / K2 HQ / Backups / Code / <repository name> / <name>-<date>-<fingerprint>.bundle
+# If GitHub ever locks the account, the copies already on Drive stay. To get the code back from one:
+#     git clone "<file>.bundle" <new folder>
+#
+# Nothing new is saved on a night when nothing changed. Old copies are removed so they don't fill Drive:
+# it keeps the newest copy of each of the last 7 days, of the last 4 weeks and of the last 3 months.
+# (Each copy holds the whole history, so older copies are only needed if history itself gets damaged.)
+# Removed copies go to the Drive bin, which Google empties after 30 days. Only files this robot made are touched.
+#
+# One-time setup: a repository secret named RCLONE_CONF holding the "k2drive" Google connection made by
+# tool/connect-code-backups.ps1 in the K2-HQ repository. The same robot file lives in every one of the owner's repos.
+
+on:
+  schedule:
+    - cron: '17 8 * * *' # about 3:17 in the morning, US Eastern time
+  workflow_dispatch: # "Run workflow" button on the Actions page
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DRIVE_FOLDER: K2 HQ/Backups/Code
+      KEEP_DAILY: '7'
+      KEEP_WEEKLY: '4'
+      KEEP_MONTHLY: '3'
+    steps:
+      - name: Load the Google Drive connection
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "::error::No Google Drive connection yet. Run tool/connect-code-backups.ps1 from K2-HQ on the laptop and save what it copies as the secret RCLONE_CONF in this repository."
+            exit 1
+          fi
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          grep -q '^\[k2drive\]' ~/.config/rclone/rclone.conf || { echo "::error::The RCLONE_CONF secret has no [k2drive] section. Make it again with tool/connect-code-backups.ps1."; exit 1; }
+
+      - name: Install rclone (the tool that talks to Drive)
+        run: |
+          sudo apt-get install -y -qq rclone >/dev/null
+          rclone version | head -1
+
+      - name: Pack the whole repository into one file
+        id: pack
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY#*/}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: basic $auth" clone --bare --quiet "https://github.com/$GITHUB_REPOSITORY.git" repo.git
+          git -C repo.git lfs version >/dev/null 2>&1 && git -C repo.git lfs ls-files --all 2>/dev/null | head -1 | grep -q . && echo "::warning::This repository uses Git LFS; large LFS files are not inside the backup."
+          # The fingerprint changes only when a branch or tag changes, so an unchanged night saves nothing.
+          fp=$(git -C repo.git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sha1sum | cut -c1-8)
+          file="$name-$(date -u +%F)-$fp.bundle"
+          git -C repo.git bundle create "$PWD/$file" --all
+          git -C repo.git bundle verify "$PWD/$file" >/dev/null
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "fp=$fp" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          ls -lh "$file"
+
+      - name: Save it to Google Drive (skipped when nothing changed)
+        env:
+          NAME: ${{ steps.pack.outputs.name }}
+          FP: ${{ steps.pack.outputs.fp }}
+          FILE: ${{ steps.pack.outputs.file }}
+        run: |
+          set -euo pipefail
+          dest="k2drive:$DRIVE_FOLDER/$NAME"
+          rclone mkdir "$dest"
+          existing=$(rclone lsf "$dest" --files-only)
+          if printf '%s\n' "$existing" | grep -qx -- "$NAME-[0-9-]*-$FP\.bundle"; then
+            echo "Nothing changed since the last backup; not saving a new copy."
+          else
+            rclone copyto "$FILE" "$dest/$FILE"
+            echo "Saved $FILE to Drive: $DRIVE_FOLDER/$NAME"
+          fi
+
+      - name: Remove old copies
+        env:
+          NAME: ${{ steps.pack.outputs.name }}
+        run: |
+          set -euo pipefail
+          dest="k2drive:$DRIVE_FOLDER/$NAME"
+          rclone lsjson "$dest" --files-only > listing.json
+          python3 - "$NAME" listing.json > remove.txt <<'PY'
+          import datetime, json, os, re, sys
+          name, listing = sys.argv[1], sys.argv[2]
+          pat = re.compile(r'^' + re.escape(name) + r'-(\d{4}-\d{2}-\d{2})-([0-9a-f]{8})\.bundle$')
+          files = []
+          for f in json.load(open(listing)):
+              m = pat.match(f['Name'])
+              if m:  # only files this robot made
+                  files.append((datetime.date.fromisoformat(m.group(1)), f.get('ModTime', ''), f['Name']))
+          files.sort(reverse=True)  # newest first
+          keep = set(n for _, _, n in files[:1])  # never remove the newest copy
+          def newest_per(bucket, count):
+              seen = []
+              for d, _, n in files:
+                  b = bucket(d)
+                  if b in seen:
+                      continue
+                  if len(seen) >= count:
+                      break
+                  seen.append(b)
+                  keep.add(n)
+          newest_per(lambda d: d, int(os.environ['KEEP_DAILY']))
+          newest_per(lambda d: d.isocalendar()[:2], int(os.environ['KEEP_WEEKLY']))
+          newest_per(lambda d: (d.year, d.month), int(os.environ['KEEP_MONTHLY']))
+          for _, _, n in files:
+              if n not in keep:
+                  print(n)
+          PY
+          if [ ! -s remove.txt ]; then echo "No old copies to remove."; exit 0; fi
+          while IFS= read -r f; do
+            rclone deletefile "$dest/$f"
+            echo "Moved to the Drive bin: $f"
+          done < remove.txt
